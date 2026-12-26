@@ -5206,29 +5206,33 @@ function boundProposedFileChange(text: string): string {
 
 // The client wire caps item detail in UTF-8 bytes (WireProjection.ts), so patches are measured so.
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
-// Room for one "@@ -a,b +c,d @@" line.
-const MAX_HUNK_HEADER_BYTES = 48;
+// Room for one "@@ -a,b +c,d @@" or marker line.
+const MAX_HUNK_HEADER_BYTES = 64;
 // Room for the card's first line about a shortened preview.
-const MAX_SHORTENED_NOTICE_BYTES = 512;
+const MAX_SHORTENED_NOTICE_BYTES = 256;
 
-const lineCount = (count: number, kind = "") =>
-  `${count.toLocaleString("en-US")} ${kind}line${count === 1 ? "" : "s"}`;
+const lineCount = (count: number) =>
+  `${count.toLocaleString("en-US")} line${count === 1 ? "" : "s"}`;
 
 interface ProposedPatch {
   /** A valid patch, so the Diff panel can draw it. */
   readonly text: string;
-  /** Set when lines were left out or cut, with what the card says about it. */
-  readonly shortened?: {
-    readonly notice: string;
-    /** The patch for the Diff panel, with the cut marked by a context line. */
-    readonly panelText: string;
-    readonly gap: { readonly line: string; readonly beforeHunk: number } | undefined;
-  };
+  /** Set when lines were left out or cut: the card's first line, and the cut's marker text. */
+  readonly shortened?: { readonly notice: string; readonly cut: string | undefined };
 }
 
 // The Diff panel marks a shortened patch with its size-limit banner.
 const proposedPanelDiff = (patch: ProposedPatch | undefined) =>
-  patch?.shortened === undefined ? patch?.text : `${patch.shortened.panelText}${TRUNCATION_MARKER}`;
+  patch?.shortened === undefined ? patch?.text : `${patch.text}${TRUNCATION_MARKER}`;
+
+// The card leads with the notice and frames the cut so it stands out from the lines around it.
+function proposedCardDiff({ text, shortened }: ProposedPatch): string {
+  if (shortened === undefined) return text;
+  const { notice, cut } = shortened;
+  const body =
+    cut === undefined ? text : text.replace(`\n #### ${cut} ####\n`, `\n####\n${cut}\n####\n`);
+  return `${notice}\n${body}`;
+}
 
 function cutLine(line: string, maxBytes: number): string {
   if (utf8Length(line) <= maxBytes) return line;
@@ -5241,11 +5245,9 @@ function cutLine(line: string, maxBytes: number): string {
   return `${prefix}…`;
 }
 
-/**
- * Formats the patch within `limit` bytes and keeps it a valid patch. When it is too long, lines in
- * the middle are dropped and the hunk around the gap is split in two, so the start and the end stay
- * whole: a long deletion can't hide the lines added after it. A line too long to keep ends in "…".
- */
+// Fits the patch in `limit` bytes by dropping middle lines, so a long deletion can't hide the lines
+// added after it; overlong lines end in "…". The Diff panel draws only unchanged lines between
+// changes, so an unchanged line marks the cut (new-side numbers after it are one higher).
 function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch | undefined {
   // formatPatch lowers the start of an empty hunk side in place, so it gets copies only.
   const format = (hunks: ReadonlyArray<StructuredPatchHunk>) =>
@@ -5255,16 +5257,15 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
   const lines = patch.hunks.flatMap((hunk, hunkIndex) => {
     let oldLine = hunk.oldStart;
     let newLine = hunk.newStart;
-    return hunk.lines.map((original) => {
-      const text = cutLine(original, Math.floor(limit / 4));
-      const line = { hunkIndex, oldLine, newLine, text, cut: text !== original };
-      if (!original.startsWith("+") && !original.startsWith("\\")) oldLine += 1;
-      if (!original.startsWith("-") && !original.startsWith("\\")) newLine += 1;
+    return hunk.lines.map((text) => {
+      const line = { hunkIndex, oldLine, newLine, text: cutLine(text, Math.floor(limit / 4)) };
+      if (!text.startsWith("+") && !text.startsWith("\\")) oldLine += 1;
+      if (!text.startsWith("-") && !text.startsWith("\\")) newLine += 1;
       return line;
     });
   });
   // Fill from both ends in turn, so the start and the end get the same room.
-  const budget = limit - utf8Length(format([])) - MAX_HUNK_HEADER_BYTES * (patch.hunks.length + 1);
+  const budget = limit - utf8Length(format([])) - MAX_HUNK_HEADER_BYTES * (patch.hunks.length + 2);
   let head = 0;
   let tail = lines.length;
   let headBytes = 0;
@@ -5281,102 +5282,39 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
       tailBytes += bytes;
     }
   }
+  const omitted = tail - head;
+  const cut = `${lineCount(omitted)} ${omitted === 1 ? "is" : "are"} not shown`;
   const hunks: StructuredPatchHunk[] = [];
   let hunk: StructuredPatchHunk | undefined;
-  let gapHunk = hunks.length;
   for (const [index, line] of lines.entries()) {
     if (index >= head && index < tail) continue;
-    const afterGap = index === tail && tail > head;
-    if (hunk === undefined || afterGap || line.hunkIndex !== lines[index - 1]?.hunkIndex) {
-      if (afterGap) gapHunk = hunks.length;
-      hunk = {
-        oldStart: line.oldLine,
-        oldLines: 0,
-        newStart: line.newLine,
-        newLines: 0,
-        lines: [],
-      };
+    const afterCut = index === tail && omitted > 0;
+    if (hunk === undefined || afterCut || line.hunkIndex !== lines[index - 1]?.hunkIndex) {
+      hunk = afterCut
+        ? {
+            oldStart: line.oldLine - 1,
+            oldLines: 1,
+            newStart: line.newLine,
+            newLines: 1,
+            lines: [` #### ${cut} ####`],
+          }
+        : { oldStart: line.oldLine, oldLines: 0, newStart: line.newLine, newLines: 0, lines: [] };
       hunks.push(hunk);
     }
     hunk.lines.push(line.text);
     if (!line.text.startsWith("+") && !line.text.startsWith("\\")) hunk.oldLines += 1;
     if (!line.text.startsWith("-") && !line.text.startsWith("\\")) hunk.newLines += 1;
   }
-  if (tail === lines.length) gapHunk = hunks.length;
   const text = format(hunks);
   if (utf8Length(text) > limit) return undefined;
-
-  const omitted = lines.slice(head, tail);
-  const cut = lines.filter((line, index) => (index < head || index >= tail) && line.cut).length;
-  const removed = lines.filter((line) => line.text.startsWith("-")).length;
-  const added = lines.filter((line) => line.text.startsWith("+")).length;
-  const first = omitted[0];
-  const last = omitted.at(-1);
-  const oneHunk = omitted.every((line) => line.hunkIndex === first?.hunkIndex);
-  const omittedRange =
-    first === undefined || last === undefined || !oneHunk
-      ? undefined
-      : omitted.every((line) => line.text.startsWith("-"))
-        ? `${lineCount(omitted.length, "removed ")} (${first.oldLine}-${last.oldLine})`
-        : omitted.every((line) => line.text.startsWith("+"))
-          ? `${lineCount(omitted.length, "added ")} (${first.newLine}-${last.newLine})`
-          : undefined;
-  const notShown =
-    omitted.length === 0
-      ? ""
-      : ` Not shown: ${omittedRange ?? `${lineCount(omitted.length)} in the middle`}.`;
-  const cutShort =
-    cut === 0 ? "" : ` ${lineCount(cut, "long ")} ${cut === 1 ? "is" : "are"} cut short.`;
-  const marker = `#### ${lineCount(omitted.length)} ${omitted.length === 1 ? "is" : "are"} not shown ####`;
-  // The panel draws no row for a cut, only for unchanged lines: mark it with one, at the start
-  // of the hunk after the cut. Its new-side number shifts the lines after it by one.
-  const gapTarget = hunks[gapHunk];
-  const panelText =
-    omitted.length === 0 || gapTarget === undefined
-      ? text
-      : format(
-          hunks.map((each, index) =>
-            index === gapHunk
-              ? {
-                  oldStart: each.oldStart - 1,
-                  oldLines: each.oldLines + 1,
-                  newStart: each.newStart,
-                  newLines: each.newLines + 1,
-                  lines: [` ${marker}`, ...each.lines],
-                }
-              : each,
-          ),
-        );
+  const count = (sign: string) => lines.filter((line) => line.text.startsWith(sign)).length;
   return {
     text,
     shortened: {
-      notice: `Preview shortened. Whole change: ${lineCount(removed)} removed, ${added.toLocaleString("en-US")} added.${notShown}${cutShort}`,
-      panelText,
-      gap:
-        omitted.length === 0
-          ? undefined
-          : {
-              // Framed so the cut stands out from the diff lines around it.
-              line: `####\n${lineCount(omitted.length)} ${omitted.length === 1 ? "is" : "are"} not shown\n####`,
-              beforeHunk: gapHunk,
-            },
+      notice: `Preview shortened. Whole change: ${lineCount(count("-"))} removed, ${count("+").toLocaleString("en-US")} added.`,
+      cut: omitted > 0 && tail < lines.length ? cut : undefined,
     },
   };
-}
-
-// The card leads with the notice and marks the gap where lines were left out.
-function proposedCardDiff(patch: ProposedPatch): string {
-  if (patch.shortened === undefined) return patch.text;
-  const { notice, gap } = patch.shortened;
-  let hunk = -1;
-  const lines = patch.text.split("\n").flatMap((line) => {
-    if (!line.startsWith("@@")) return [line];
-    hunk += 1;
-    return gap !== undefined && hunk === gap.beforeHunk ? [gap.line, line] : [line];
-  });
-  // A gap after the last hunk goes before the final empty line.
-  if (gap !== undefined && gap.beforeHunk > hunk) lines.splice(-1, 0, gap.line);
-  return `${notice}\n${lines.join("\n")}`;
 }
 
 // Every line of a Write's body is added, so the patch needs no diff.

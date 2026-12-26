@@ -1927,7 +1927,7 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         new_string: "![diagram](docs/diagram.png)",
       },
       expected: [
-        "Preview shortened. Whole change: 1 line removed, 1 added. 1 long line is cut short.\n--- /workspace/AGENTS.md\n",
+        "Preview shortened. Whole change: 1 line removed, 1 added.\n--- /workspace/AGENTS.md\n",
         "A…\n+![diagram](docs/diagram.png)\n",
       ],
       panelIncludes: [
@@ -1948,11 +1948,10 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         new_string: "один рядок",
       },
       expected: [
-        "Preview shortened. Whole change: 1,000 lines removed, 1 added. Not shown: ",
-        " removed lines (",
+        "Preview shortened. Whole change: 1,000 lines removed, 1 added.\n--- /workspace/notes.md\n",
         "\n-рядок 0 старого тексту\n",
-        "\n####\n",
-        " lines are not shown\n####\n@@ -",
+        " @@\n####\n",
+        " lines are not shown\n####\n-рядок ",
         "\n-рядок 999 старого тексту\n+один рядок\n",
       ],
       panelIncludes: [
