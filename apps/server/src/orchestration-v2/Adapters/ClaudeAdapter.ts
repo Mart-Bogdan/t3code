@@ -20,6 +20,7 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { field, text } from "../unknownField.ts";
 import { shouldPrepareBackgroundCompaction } from "../BackgroundCompaction.ts";
+import { TRUNCATION_MARKER } from "../WireProjection.ts";
 import { mergeWorkflowAgentMetadata, type WorkflowAgentMetadata } from "../workflowAgentAnswers.ts";
 import {
   initialWorkflowAgentTranscriptCursor,
@@ -5191,21 +5192,41 @@ const decodeClaudeWriteInput = Schema.decodeUnknownOption(
   Schema.Struct({ file_path: Schema.String, content: Schema.String }),
 );
 
+// A shortened preview says so on its first line: the card's text box opens at the top.
 function boundProposedFileChange(text: string): string {
   if (text.length <= MAX_PROPOSED_FILE_CHANGE_LENGTH) return text;
   const notice = (omitted: number) =>
-    `\n… ${omitted.toLocaleString("en-US")} more characters are not shown`;
+    `Preview shortened. Not shown: the last ${omitted.toLocaleString("en-US")} characters.\n`;
   // The notice counts toward the cap: reserve room for it at the largest count it can show.
   const kept = withoutTrailingHighSurrogate(
     text.slice(0, MAX_PROPOSED_FILE_CHANGE_LENGTH - notice(text.length).length),
   );
-  return `${kept}${notice(text.length - kept.length)}`;
+  return `${notice(text.length - kept.length)}${kept}`;
 }
 
 // The client wire caps item detail in UTF-8 bytes (WireProjection.ts), so patches are measured so.
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
 // Room for one "@@ -a,b +c,d @@" line.
 const MAX_HUNK_HEADER_BYTES = 48;
+// Room for the card's first line about a shortened preview.
+const MAX_SHORTENED_NOTICE_BYTES = 512;
+
+const lineCount = (count: number, kind = "") =>
+  `${count.toLocaleString("en-US")} ${kind}line${count === 1 ? "" : "s"}`;
+
+interface ProposedPatch {
+  /** A valid patch, so the Diff panel can draw it. */
+  readonly text: string;
+  /** Set when lines were left out or cut, with what the card says about it. */
+  readonly shortened?: {
+    readonly notice: string;
+    readonly gap: { readonly line: string; readonly beforeHunk: number } | undefined;
+  };
+}
+
+// The Diff panel marks a shortened patch with its size-limit banner.
+const proposedPanelDiff = (patch: ProposedPatch | undefined) =>
+  patch?.shortened === undefined ? patch?.text : `${patch.text}${TRUNCATION_MARKER}`;
 
 function cutLine(line: string, maxBytes: number): string {
   if (utf8Length(line) <= maxBytes) return line;
@@ -5223,19 +5244,20 @@ function cutLine(line: string, maxBytes: number): string {
  * the middle are dropped and the hunk around the gap is split in two, so the start and the end stay
  * whole: a long deletion can't hide the lines added after it. A line too long to keep ends in "…".
  */
-function formatPatchWithin(patch: StructuredPatch, limit: number): string | undefined {
+function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch | undefined {
   // formatPatch lowers the start of an empty hunk side in place, so it gets copies only.
   const format = (hunks: ReadonlyArray<StructuredPatchHunk>) =>
     formatPatch({ ...patch, hunks: hunks.map((hunk) => ({ ...hunk })) }, FILE_HEADERS_ONLY);
   const whole = format(patch.hunks);
-  if (utf8Length(whole) <= limit) return whole;
+  if (utf8Length(whole) <= limit) return { text: whole };
   const lines = patch.hunks.flatMap((hunk, hunkIndex) => {
     let oldLine = hunk.oldStart;
     let newLine = hunk.newStart;
-    return hunk.lines.map((text) => {
-      const line = { hunkIndex, oldLine, newLine, text: cutLine(text, Math.floor(limit / 4)) };
-      if (!text.startsWith("+") && !text.startsWith("\\")) oldLine += 1;
-      if (!text.startsWith("-") && !text.startsWith("\\")) newLine += 1;
+    return hunk.lines.map((original) => {
+      const text = cutLine(original, Math.floor(limit / 4));
+      const line = { hunkIndex, oldLine, newLine, text, cut: text !== original };
+      if (!original.startsWith("+") && !original.startsWith("\\")) oldLine += 1;
+      if (!original.startsWith("-") && !original.startsWith("\\")) newLine += 1;
       return line;
     });
   });
@@ -5259,13 +5281,12 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): string | unde
   }
   const hunks: StructuredPatchHunk[] = [];
   let hunk: StructuredPatchHunk | undefined;
+  let gapHunk = hunks.length;
   for (const [index, line] of lines.entries()) {
     if (index >= head && index < tail) continue;
-    if (
-      hunk === undefined ||
-      (index === tail && tail > head) ||
-      line.hunkIndex !== lines[index - 1]?.hunkIndex
-    ) {
+    const afterGap = index === tail && tail > head;
+    if (hunk === undefined || afterGap || line.hunkIndex !== lines[index - 1]?.hunkIndex) {
+      if (afterGap) gapHunk = hunks.length;
       hunk = {
         oldStart: line.oldLine,
         oldLines: 0,
@@ -5279,8 +5300,59 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): string | unde
     if (!line.text.startsWith("+") && !line.text.startsWith("\\")) hunk.oldLines += 1;
     if (!line.text.startsWith("-") && !line.text.startsWith("\\")) hunk.newLines += 1;
   }
-  const bounded = format(hunks);
-  return utf8Length(bounded) <= limit ? bounded : undefined;
+  if (tail === lines.length) gapHunk = hunks.length;
+  const text = format(hunks);
+  if (utf8Length(text) > limit) return undefined;
+
+  const omitted = lines.slice(head, tail);
+  const cut = lines.filter((line, index) => (index < head || index >= tail) && line.cut).length;
+  const removed = lines.filter((line) => line.text.startsWith("-")).length;
+  const added = lines.filter((line) => line.text.startsWith("+")).length;
+  const first = omitted[0];
+  const last = omitted.at(-1);
+  const oneHunk = omitted.every((line) => line.hunkIndex === first?.hunkIndex);
+  const omittedRange =
+    first === undefined || last === undefined || !oneHunk
+      ? undefined
+      : omitted.every((line) => line.text.startsWith("-"))
+        ? `${lineCount(omitted.length, "removed ")} (${first.oldLine}-${last.oldLine})`
+        : omitted.every((line) => line.text.startsWith("+"))
+          ? `${lineCount(omitted.length, "added ")} (${first.newLine}-${last.newLine})`
+          : undefined;
+  const notShown =
+    omitted.length === 0
+      ? ""
+      : ` Not shown: ${omittedRange ?? `${lineCount(omitted.length)} in the middle`}.`;
+  const cutShort =
+    cut === 0 ? "" : ` ${lineCount(cut, "long ")} ${cut === 1 ? "is" : "are"} cut short.`;
+  return {
+    text,
+    shortened: {
+      notice: `Preview shortened. Whole change: ${lineCount(removed)} removed, ${added.toLocaleString("en-US")} added.${notShown}${cutShort}`,
+      gap:
+        omitted.length === 0
+          ? undefined
+          : {
+              line: `… ${lineCount(omitted.length)} ${omitted.length === 1 ? "is" : "are"} not shown …`,
+              beforeHunk: gapHunk,
+            },
+    },
+  };
+}
+
+// The card leads with the notice and marks the gap where lines were left out.
+function proposedCardDiff(patch: ProposedPatch): string {
+  if (patch.shortened === undefined) return patch.text;
+  const { notice, gap } = patch.shortened;
+  let hunk = -1;
+  const lines = patch.text.split("\n").flatMap((line) => {
+    if (!line.startsWith("@@")) return [line];
+    hunk += 1;
+    return gap !== undefined && hunk === gap.beforeHunk ? [gap.line, line] : [line];
+  });
+  // A gap after the last hunk goes before the final empty line.
+  if (gap !== undefined && gap.beforeHunk > hunk) lines.splice(-1, 0, gap.line);
+  return `${notice}\n${lines.join("\n")}`;
 }
 
 // Every line of a Write's body is added, so the patch needs no diff.
@@ -5289,7 +5361,7 @@ function claudeWritePatch(filePath: string, content: string): string | undefined
   const lines = content.split("\n");
   const endsWithNewline = lines.at(-1) === "";
   if (endsWithNewline) lines.pop();
-  return formatPatchWithin(
+  const patch = formatPatchWithin(
     {
       oldFileName: filePath,
       newFileName: filePath,
@@ -5308,8 +5380,9 @@ function claudeWritePatch(filePath: string, content: string): string | undefined
         },
       ],
     },
-    MAX_PROPOSED_FILE_CHANGE_LENGTH,
+    MAX_PROPOSED_FILE_CHANGE_LENGTH - utf8Length(TRUNCATION_MARKER),
   );
+  return proposedPanelDiff(patch);
 }
 
 /** The change an Edit or Write asks to make, for the approval card (`prompt`) and the Diff panel. */
@@ -5356,14 +5429,17 @@ function claudeProposedFileChange(
     };
   }
   if (patch.hunks.length === 0) return undefined;
-  const diffStr = formatPatchWithin(patch, MAX_PROPOSED_FILE_CHANGE_LENGTH - utf8Length(scope));
+  const proposed = formatPatchWithin(
+    patch,
+    MAX_PROPOSED_FILE_CHANGE_LENGTH - utf8Length(scope) - MAX_SHORTENED_NOTICE_BYTES,
+  );
   return {
-    // The card shows the same patch as the Diff panel.
+    // The card shows the same patch as the Diff panel, with the notes on what is left out.
     prompt:
-      diffStr === undefined
+      proposed === undefined
         ? boundProposedFileChange(`${scope}${formatPatch(patch, FILE_HEADERS_ONLY)}`)
-        : `${scope}${diffStr}`,
-    diffStr,
+        : `${scope}${proposedCardDiff(proposed)}`,
+    diffStr: proposedPanelDiff(proposed),
   };
 }
 

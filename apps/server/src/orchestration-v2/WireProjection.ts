@@ -40,7 +40,8 @@ const COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS = 320;
 // Same link shape clients strip from subagent card text. It also matches brackets that are no link,
 // with no destination group, because retrying from each `[` is quadratic.
 const MARKDOWN_LINK = /!?\[([^\]]+)(?:$|\](\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\))?)/g;
-const TRUNCATION_MARKER = "\n… output truncated for transport";
+// The web Diff panel shows its "preview exceeds the size limit" banner for a diff ending in it.
+export const TRUNCATION_MARKER = "\n… output truncated for transport";
 const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
 
 interface WireProjectionOptions {

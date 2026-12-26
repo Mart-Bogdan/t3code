@@ -1927,10 +1927,13 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         new_string: "![diagram](docs/diagram.png)",
       },
       expected: [
-        "@@ -1,1 +1,1 @@\n-![diagram](data:image/png;base64,AAAA",
+        "Preview shortened. Whole change: 1 line removed, 1 added. 1 long line is cut short.\n--- /workspace/AGENTS.md\n",
         "A…\n+![diagram](docs/diagram.png)\n",
       ],
-      diffIsCard: true,
+      panelIncludes: [
+        "@@ -1,1 +1,1 @@\n-![diagram](data:image/png;base64,AAAA",
+        "A…\n+![diagram](docs/diagram.png)\n\n… output truncated for transport",
+      ],
     },
     {
       // Over the byte limit though under it in characters: the middle goes, both ends stay whole.
@@ -1945,11 +1948,16 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         new_string: "один рядок",
       },
       expected: [
-        "@@ -1,",
+        "Preview shortened. Whole change: 1,000 lines removed, 1 added. Not shown: ",
+        " removed lines (",
         "\n-рядок 0 старого тексту\n",
+        " lines are not shown …\n@@ -",
         "\n-рядок 999 старого тексту\n+один рядок\n",
       ],
-      diffIsCard: true,
+      panelIncludes: [
+        "\n-рядок 0 старого тексту\n",
+        "\n-рядок 999 старого тексту\n+один рядок\n\n… output truncated for transport",
+      ],
     },
     {
       case: "declined Write",
@@ -2001,13 +2009,21 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
       const prompt =
         approval.turnItem.type === "approval_request" ? approval.turnItem.prompt : undefined;
       assert.isDefined(prompt);
+      assert.isAtMost(prompt.length, 32_768);
       for (const line of row.expected) assert.include(prompt, line);
-      // Open diff on the waiting row shows the same change, within the wire's byte limit.
+      // Open diff on the waiting row shows the same change, within the wire's byte limit; a
+      // shortened one ends in the marker the panel shows its size-limit banner for.
       const fileChange = h.harness
         .eventsOf("turn_item.updated")
         .findLast((e) => e.turnItem.type === "file_change")?.turnItem;
       const diffStr = fileChange?.type === "file_change" ? fileChange.diffStr : "";
-      assert.equal(diffStr, row.diffIsCard === true ? prompt : row.diffStr);
+      if (row.panelIncludes === undefined) {
+        assert.equal(diffStr, row.diffStr);
+      } else {
+        assert.isDefined(diffStr);
+        for (const part of row.panelIncludes) assert.include(diffStr, part);
+        assert.notInclude(diffStr, "Preview shortened");
+      }
       assert.isAtMost(Buffer.byteLength(diffStr ?? "", "utf8"), 32_768);
 
       const decline = row.decline === true;
