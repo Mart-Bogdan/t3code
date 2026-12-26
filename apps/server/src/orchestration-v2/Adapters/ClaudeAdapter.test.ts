@@ -1918,6 +1918,40 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
       diffStr: "--- /workspace/list.txt\n+++ /workspace/list.txt\n@@ -1,2 +1,4 @@\n a\n b\n+c\n+\n",
     },
     {
+      // A line too long to keep is cut; the short addition after it stays.
+      case: "Edit replacing an embedded image with a link",
+      toolName: "Edit",
+      toolInput: {
+        file_path: "/workspace/AGENTS.md",
+        old_string: `![diagram](data:image/png;base64,${"A".repeat(34_000)})`,
+        new_string: "![diagram](docs/diagram.png)",
+      },
+      expected: [
+        "@@ -1,1 +1,1 @@\n-![diagram](data:image/png;base64,AAAA",
+        "A…\n+![diagram](docs/diagram.png)\n",
+      ],
+      diffIsCard: true,
+    },
+    {
+      // Over the byte limit though under it in characters: the middle goes, both ends stay whole.
+      case: "Edit replacing many non-ASCII lines with one",
+      toolName: "Edit",
+      toolInput: {
+        file_path: "/workspace/notes.md",
+        old_string: Array.from(
+          { length: 1_000 },
+          (_, index) => `рядок ${index} старого тексту`,
+        ).join("\n"),
+        new_string: "один рядок",
+      },
+      expected: [
+        "@@ -1,",
+        "\n-рядок 0 старого тексту\n",
+        "\n-рядок 999 старого тексту\n+один рядок\n",
+      ],
+      diffIsCard: true,
+    },
+    {
       case: "declined Write",
       toolName: "Write",
       toolInput: { file_path: "/workspace/notes.md", content: "# Notes\nSome body.\n" },
@@ -1968,11 +2002,13 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         approval.turnItem.type === "approval_request" ? approval.turnItem.prompt : undefined;
       assert.isDefined(prompt);
       for (const line of row.expected) assert.include(prompt, line);
-      // Open diff on the waiting row shows the same change.
+      // Open diff on the waiting row shows the same change, within the wire's byte limit.
       const fileChange = h.harness
         .eventsOf("turn_item.updated")
         .findLast((e) => e.turnItem.type === "file_change")?.turnItem;
-      assert.equal(fileChange?.type === "file_change" ? fileChange.diffStr : "", row.diffStr);
+      const diffStr = fileChange?.type === "file_change" ? fileChange.diffStr : "";
+      assert.equal(diffStr, row.diffIsCard === true ? prompt : row.diffStr);
+      assert.isAtMost(Buffer.byteLength(diffStr ?? "", "utf8"), 32_768);
 
       const decline = row.decline === true;
       yield* h.runtime.respondToRuntimeRequest({

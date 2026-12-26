@@ -179,7 +179,13 @@ import {
   resolveIdleCompaction,
 } from "@t3tools/contracts/settings";
 
-import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
+import {
+  FILE_HEADERS_ONLY,
+  formatPatch,
+  structuredPatch,
+  type StructuredPatch,
+  type StructuredPatchHunk,
+} from "diff";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- A synchronous digest inside the pure note filter.
 import * as NodeCrypto from "node:crypto";
 import * as Cause from "effect/Cause";
@@ -5196,17 +5202,114 @@ function boundProposedFileChange(text: string): string {
   return `${kept}${notice(text.length - kept.length)}`;
 }
 
+// The client wire caps item detail in UTF-8 bytes (WireProjection.ts), so patches are measured so.
+const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
+// Room for one "@@ -a,b +c,d @@" line.
+const MAX_HUNK_HEADER_BYTES = 48;
+
+function cutLine(line: string, maxBytes: number): string {
+  if (utf8Length(line) <= maxBytes) return line;
+  const budget = maxBytes - utf8Length("…");
+  // Decoding without a flush drops a multi-byte character split at the byte cut.
+  const prefix = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    Buffer.from(withoutTrailingHighSurrogate(line.slice(0, budget)), "utf8").subarray(0, budget),
+    { stream: true },
+  );
+  return `${prefix}…`;
+}
+
+/**
+ * Formats the patch within `limit` bytes and keeps it a valid patch. When it is too long, lines in
+ * the middle are dropped and the hunk around the gap is split in two, so the start and the end stay
+ * whole: a long deletion can't hide the lines added after it. A line too long to keep ends in "…".
+ */
+function formatPatchWithin(patch: StructuredPatch, limit: number): string | undefined {
+  // formatPatch lowers the start of an empty hunk side in place, so it gets copies only.
+  const format = (hunks: ReadonlyArray<StructuredPatchHunk>) =>
+    formatPatch({ ...patch, hunks: hunks.map((hunk) => ({ ...hunk })) }, FILE_HEADERS_ONLY);
+  const whole = format(patch.hunks);
+  if (utf8Length(whole) <= limit) return whole;
+  const lines = patch.hunks.flatMap((hunk, hunkIndex) => {
+    let oldLine = hunk.oldStart;
+    let newLine = hunk.newStart;
+    return hunk.lines.map((text) => {
+      const line = { hunkIndex, oldLine, newLine, text: cutLine(text, Math.floor(limit / 4)) };
+      if (!text.startsWith("+") && !text.startsWith("\\")) oldLine += 1;
+      if (!text.startsWith("-") && !text.startsWith("\\")) newLine += 1;
+      return line;
+    });
+  });
+  // Fill from both ends in turn, so the start and the end get the same room.
+  const budget = limit - utf8Length(format([])) - MAX_HUNK_HEADER_BYTES * (patch.hunks.length + 1);
+  let head = 0;
+  let tail = lines.length;
+  let headBytes = 0;
+  let tailBytes = 0;
+  while (head < tail) {
+    const fromHead = headBytes <= tailBytes;
+    const bytes = utf8Length((fromHead ? lines[head] : lines[tail - 1])?.text ?? "") + 1;
+    if (headBytes + tailBytes + bytes > budget) break;
+    if (fromHead) {
+      head += 1;
+      headBytes += bytes;
+    } else {
+      tail -= 1;
+      tailBytes += bytes;
+    }
+  }
+  const hunks: StructuredPatchHunk[] = [];
+  let hunk: StructuredPatchHunk | undefined;
+  for (const [index, line] of lines.entries()) {
+    if (index >= head && index < tail) continue;
+    if (
+      hunk === undefined ||
+      (index === tail && tail > head) ||
+      line.hunkIndex !== lines[index - 1]?.hunkIndex
+    ) {
+      hunk = {
+        oldStart: line.oldLine,
+        oldLines: 0,
+        newStart: line.newLine,
+        newLines: 0,
+        lines: [],
+      };
+      hunks.push(hunk);
+    }
+    hunk.lines.push(line.text);
+    if (!line.text.startsWith("+") && !line.text.startsWith("\\")) hunk.oldLines += 1;
+    if (!line.text.startsWith("-") && !line.text.startsWith("\\")) hunk.newLines += 1;
+  }
+  const bounded = format(hunks);
+  return utf8Length(bounded) <= limit ? bounded : undefined;
+}
+
 // Every line of a Write's body is added, so the patch needs no diff.
 function claudeWritePatch(filePath: string, content: string): string | undefined {
-  if (content.length === 0 || content.length > MAX_PROPOSED_FILE_CHANGE_LENGTH) return undefined;
+  if (content.length === 0) return undefined;
   const lines = content.split("\n");
   const endsWithNewline = lines.at(-1) === "";
   if (endsWithNewline) lines.pop();
-  const body = lines.map((line) => `+${line}\n`).join("");
-  const patch = `--- ${filePath}\n+++ ${filePath}\n@@ -0,0 +1,${lines.length} @@\n${body}${
-    endsWithNewline ? "" : "\\ No newline at end of file\n"
-  }`;
-  return patch.length <= MAX_PROPOSED_FILE_CHANGE_LENGTH ? patch : undefined;
+  return formatPatchWithin(
+    {
+      oldFileName: filePath,
+      newFileName: filePath,
+      oldHeader: undefined,
+      newHeader: undefined,
+      hunks: [
+        {
+          oldStart: 1,
+          oldLines: 0,
+          newStart: 1,
+          newLines: lines.length,
+          lines: [
+            ...lines.map((line) => `+${line}`),
+            ...(endsWithNewline ? [] : ["\\ No newline at end of file"]),
+          ],
+        },
+      ],
+    },
+    MAX_PROPOSED_FILE_CHANGE_LENGTH,
+  );
 }
 
 /** The change an Edit or Write asks to make, for the approval card (`prompt`) and the Diff panel. */
@@ -5253,10 +5356,14 @@ function claudeProposedFileChange(
     };
   }
   if (patch.hunks.length === 0) return undefined;
-  const diffStr = formatPatch(patch, FILE_HEADERS_ONLY);
+  const diffStr = formatPatchWithin(patch, MAX_PROPOSED_FILE_CHANGE_LENGTH - utf8Length(scope));
   return {
-    prompt: boundProposedFileChange(`${scope}${diffStr}`),
-    diffStr: diffStr.length <= MAX_PROPOSED_FILE_CHANGE_LENGTH ? diffStr : undefined,
+    // The card shows the same patch as the Diff panel.
+    prompt:
+      diffStr === undefined
+        ? boundProposedFileChange(`${scope}${formatPatch(patch, FILE_HEADERS_ONLY)}`)
+        : `${scope}${diffStr}`,
+    diffStr,
   };
 }
 
