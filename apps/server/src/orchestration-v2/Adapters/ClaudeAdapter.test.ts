@@ -1951,7 +1951,8 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         "Preview shortened. Whole change: 1,000 lines removed, 1 added. Not shown: ",
         " removed lines (",
         "\n-рядок 0 старого тексту\n",
-        " lines are not shown …\n@@ -",
+        "\n####\n",
+        " lines are not shown\n####\n@@ -",
         "\n-рядок 999 старого тексту\n+один рядок\n",
       ],
       panelIncludes: [

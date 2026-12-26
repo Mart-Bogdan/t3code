@@ -5333,7 +5333,8 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
         omitted.length === 0
           ? undefined
           : {
-              line: `… ${lineCount(omitted.length)} ${omitted.length === 1 ? "is" : "are"} not shown …`,
+              // Framed so the cut stands out from the diff lines around it.
+              line: `####\n${lineCount(omitted.length)} ${omitted.length === 1 ? "is" : "are"} not shown\n####`,
               beforeHunk: gapHunk,
             },
     },
