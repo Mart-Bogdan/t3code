@@ -5229,9 +5229,12 @@ const proposedPanelDiff = (patch: ProposedPatch | undefined) =>
 function proposedCardDiff({ text, shortened }: ProposedPatch): string {
   if (shortened === undefined) return text;
   const { notice, cut } = shortened;
-  const body =
-    cut === undefined ? text : text.replace(`\n #### ${cut} ####\n`, `\n####\n${cut}\n####\n`);
-  return `${notice}\n${body}`;
+  const marker = `\n #### ${cut} ####\n`;
+  const at = cut === undefined ? -1 : text.indexOf(marker);
+  if (at < 0) return `${notice}\n${text}`;
+  // The frame goes before the "@@" line of the hunk the marker opens.
+  const header = text.lastIndexOf("\n", at - 1);
+  return `${notice}\n${text.slice(0, header)}\n####\n${cut}\n####${text.slice(header, at)}\n${text.slice(at + marker.length)}`;
 }
 
 function cutLine(line: string, maxBytes: number): string {
@@ -5283,26 +5286,29 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
     }
   }
   const omitted = tail - head;
-  // The marker takes the number of a dropped line on each side that has one; elsewhere the
-  // numbers after it are one higher.
-  const dropsOld = lines.slice(head, tail).some((line) => !line.text.startsWith("+"));
-  const dropsNew = lines.slice(head, tail).some((line) => !line.text.startsWith("-"));
+  const dropped = lines.slice(head, tail);
+  const dropsOld = dropped.some((line) => !line.text.startsWith("+"));
+  // The panel reads a jump in new-side numbers as unchanged lines, so they continue across the
+  // cut: after it they are off by the dropped new-side lines, less the marker's own.
+  const newShift = 1 - dropped.filter((line) => !line.text.startsWith("-")).length;
   const cut = `${lineCount(omitted)} ${omitted === 1 ? "is" : "are"} not shown`;
   const hunks: StructuredPatchHunk[] = [];
   let hunk: StructuredPatchHunk | undefined;
   for (const [index, line] of lines.entries()) {
     if (index >= head && index < tail) continue;
     const afterCut = index === tail && omitted > 0;
+    const newLine = index >= tail && omitted > 0 ? line.newLine + newShift : line.newLine;
     if (hunk === undefined || afterCut || line.hunkIndex !== lines[index - 1]?.hunkIndex) {
       hunk = afterCut
         ? {
+            // The marker takes a dropped line's old number when there is one.
             oldStart: dropsOld ? line.oldLine - 1 : line.oldLine,
             oldLines: 1,
-            newStart: dropsNew ? line.newLine - 1 : line.newLine,
+            newStart: newLine - 1,
             newLines: 1,
             lines: [` #### ${cut} ####`],
           }
-        : { oldStart: line.oldLine, oldLines: 0, newStart: line.newLine, newLines: 0, lines: [] };
+        : { oldStart: line.oldLine, oldLines: 0, newStart: newLine, newLines: 0, lines: [] };
       hunks.push(hunk);
     }
     hunk.lines.push(line.text);
