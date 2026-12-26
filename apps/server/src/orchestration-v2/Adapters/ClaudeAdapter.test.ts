@@ -1957,6 +1957,9 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
       ],
       panelIncludes: [
         "\n-рядок 0 старого тексту\n",
+        // The panel draws no row for a cut, so an unchanged line marks it.
+        " @@\n #### ",
+        " lines are not shown ####\n-рядок ",
         "\n-рядок 999 старого тексту\n+один рядок\n\n… output truncated for transport",
       ],
     },

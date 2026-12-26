@@ -5220,13 +5220,15 @@ interface ProposedPatch {
   /** Set when lines were left out or cut, with what the card says about it. */
   readonly shortened?: {
     readonly notice: string;
+    /** The patch for the Diff panel, with the cut marked by a context line. */
+    readonly panelText: string;
     readonly gap: { readonly line: string; readonly beforeHunk: number } | undefined;
   };
 }
 
 // The Diff panel marks a shortened patch with its size-limit banner.
 const proposedPanelDiff = (patch: ProposedPatch | undefined) =>
-  patch?.shortened === undefined ? patch?.text : `${patch.text}${TRUNCATION_MARKER}`;
+  patch?.shortened === undefined ? patch?.text : `${patch.shortened.panelText}${TRUNCATION_MARKER}`;
 
 function cutLine(line: string, maxBytes: number): string {
   if (utf8Length(line) <= maxBytes) return line;
@@ -5325,10 +5327,31 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
       : ` Not shown: ${omittedRange ?? `${lineCount(omitted.length)} in the middle`}.`;
   const cutShort =
     cut === 0 ? "" : ` ${lineCount(cut, "long ")} ${cut === 1 ? "is" : "are"} cut short.`;
+  const marker = `#### ${lineCount(omitted.length)} ${omitted.length === 1 ? "is" : "are"} not shown ####`;
+  // The panel draws no row for a cut, only for unchanged lines: mark it with one, at the start
+  // of the hunk after the cut. Its new-side number shifts the lines after it by one.
+  const gapTarget = hunks[gapHunk];
+  const panelText =
+    omitted.length === 0 || gapTarget === undefined
+      ? text
+      : format(
+          hunks.map((each, index) =>
+            index === gapHunk
+              ? {
+                  oldStart: each.oldStart - 1,
+                  oldLines: each.oldLines + 1,
+                  newStart: each.newStart,
+                  newLines: each.newLines + 1,
+                  lines: [` ${marker}`, ...each.lines],
+                }
+              : each,
+          ),
+        );
   return {
     text,
     shortened: {
       notice: `Preview shortened. Whole change: ${lineCount(removed)} removed, ${added.toLocaleString("en-US")} added.${notShown}${cutShort}`,
+      panelText,
       gap:
         omitted.length === 0
           ? undefined
@@ -5381,7 +5404,7 @@ function claudeWritePatch(filePath: string, content: string): string | undefined
         },
       ],
     },
-    MAX_PROPOSED_FILE_CHANGE_LENGTH - utf8Length(TRUNCATION_MARKER),
+    MAX_PROPOSED_FILE_CHANGE_LENGTH - MAX_SHORTENED_NOTICE_BYTES,
   );
   return proposedPanelDiff(patch);
 }
