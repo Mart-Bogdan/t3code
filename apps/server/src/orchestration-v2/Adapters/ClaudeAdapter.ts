@@ -5247,7 +5247,7 @@ function cutLine(line: string, maxBytes: number): string {
 
 // Fits the patch in `limit` bytes by dropping middle lines, so a long deletion can't hide the lines
 // added after it; overlong lines end in "…". The Diff panel draws only unchanged lines between
-// changes, so an unchanged line marks the cut (new-side numbers after it are one higher).
+// changes, so an unchanged line marks the cut.
 function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch | undefined {
   // formatPatch lowers the start of an empty hunk side in place, so it gets copies only.
   const format = (hunks: ReadonlyArray<StructuredPatchHunk>) =>
@@ -5283,6 +5283,10 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
     }
   }
   const omitted = tail - head;
+  // The marker takes the number of a dropped line on each side that has one; elsewhere the
+  // numbers after it are one higher.
+  const dropsOld = lines.slice(head, tail).some((line) => !line.text.startsWith("+"));
+  const dropsNew = lines.slice(head, tail).some((line) => !line.text.startsWith("-"));
   const cut = `${lineCount(omitted)} ${omitted === 1 ? "is" : "are"} not shown`;
   const hunks: StructuredPatchHunk[] = [];
   let hunk: StructuredPatchHunk | undefined;
@@ -5292,9 +5296,9 @@ function formatPatchWithin(patch: StructuredPatch, limit: number): ProposedPatch
     if (hunk === undefined || afterCut || line.hunkIndex !== lines[index - 1]?.hunkIndex) {
       hunk = afterCut
         ? {
-            oldStart: line.oldLine - 1,
+            oldStart: dropsOld ? line.oldLine - 1 : line.oldLine,
             oldLines: 1,
-            newStart: line.newLine,
+            newStart: dropsNew ? line.newLine - 1 : line.newLine,
             newLines: 1,
             lines: [` #### ${cut} ####`],
           }
